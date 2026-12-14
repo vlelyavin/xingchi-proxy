@@ -25,7 +25,7 @@ from .keystore import KeyStore
 from .proxy import ProxyMixin
 
 HEALTH_PAYLOAD = {
-    "service": "xingchi-gateway",
+    "service": "xingchi-proxy",
     "status": "ok",
     "model": DEFAULT_MODEL,
 }

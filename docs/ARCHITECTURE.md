@@ -1,4 +1,4 @@
-# Arsitektur xingchi-gateway
+# Arsitektur xingchi-proxy
 
 Gateway lokal berbahasa Python stdlib yang menerjemahkan klien Chat Completions
 ke `POST /v1/responses` milik upstream xingchi, plus passthrough Responses.
