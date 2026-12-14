@@ -1,0 +1,15 @@
+[Unit]
+Description=xingchi-proxy: OpenAI-compatible relay for api.xingchiapi.com
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@REPO@
+EnvironmentFile=@REPO@/.env
+ExecStart=/usr/bin/python3 @REPO@/gateway.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,272 @@
+"""Mixin streaming SSE untuk ProxyMixin.
+
+Mengalirkan passthrough SSE Responses dan menerjemahkan event SSE Responses
+menjadi chunk Chat Completions sambil mencatat usage, keepalive, dan diagnostic log.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+
+from .config import DEFAULT_MODEL, DEFAULT_SSE_KEEPALIVE_SECONDS
+from .handler_io import close_quietly
+from .trace import RequestTrace
+from .translate import (
+    ChatStreamState,
+    stream_done_chunk,
+    strip_instructions,
+)
+from .upstream import UpstreamStreamError, read_stream_response
+
+
+class _SseKeepalive:
+    """Mengirim komentar SSE ': keepalive' secara periodik saat upstream diam."""
+
+    def __init__(self, handler, interval: float):
+        self._handler = handler
+        self._interval = interval
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._last_write = time.monotonic()
+        self._dead = False
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> "_SseKeepalive":
+        if self._interval > 0:
+            self._thread = threading.Thread(
+                target=self._loop, name="sse-keepalive", daemon=True
+            )
+            self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=0.5)
+
+    def write_bytes(self, payload: bytes, flush: bool = True) -> bool:
+        with self._lock:
+            if self._dead:
+                return False
+            if not self._handler.write_bytes(payload):
+                self._dead = True
+                return False
+            if flush:
+                self._handler.flush_client()
+            self._last_write = time.monotonic()
+            return True
+
+    def write_json(self, payload: dict) -> bool:
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        return self.write_bytes(f"data: {data}\n\n".encode("utf-8"))
+
+    def write_done(self) -> bool:
+        return self.write_bytes(b"data: [DONE]\n\n")
+
+    def _loop(self) -> None:
+        if self._interval <= 0:
+            return
+        while not self._dead and not self._stop.is_set():
+            remaining = self._interval - (time.monotonic() - self._last_write)
+            if remaining > 0:
+                if self._stop.wait(remaining):
+                    return
+                continue
+            with self._lock:
+                if self._dead or self._stop.is_set():
+                    return
+                if time.monotonic() - self._last_write < self._interval:
+                    continue
+                if not self._handler.write_bytes(b": keepalive\n\n"):
+                    self._dead = True
+                    return
+                self._handler.flush_client()
+                self._last_write = time.monotonic()
+
+
+class StreamMixin:
+    """Potongan proxy yang menangani streaming SSE ke client."""
+
+    def _keepalive_interval(self) -> float:
+        config = getattr(self, "config", None)
+        value = getattr(
+            config, "sse_keepalive_seconds", DEFAULT_SSE_KEEPALIVE_SECONDS
+        )
+        return float(value) if isinstance(value, (int, float)) and value > 0 else 0.0
+
+    def stream_passthrough_responses(
+        self, response, trace: RequestTrace | None = None
+    ) -> None:
+        content_type = response.headers.get("Content-Type", "text/event-stream")
+        self.start_sse(response.status, content_type)
+        route = trace.context["route"] if trace is not None else self.request_path()
+        keepalive = _SseKeepalive(self, self._keepalive_interval()).start()
+        disconnected = False
+        saw_done = False
+        stream_error: UpstreamStreamError | None = None
+
+        try:
+            try:
+                for _, data in read_stream_response(response):
+                    if not data:
+                        continue
+                    if trace is not None:
+                        self.accumulate_sse(trace, data)
+                    if data == "[DONE]":
+                        saw_done = True
+                    else:
+                        has_instructions = '"instructions"' in data
+                        need_usage = trace is not None and '"usage"' in data
+                        if has_instructions or need_usage:
+                            try:
+                                parsed = json.loads(data)
+                            except json.JSONDecodeError:
+                                parsed = None
+                            if parsed is not None:
+                                if need_usage:
+                                    self.capture_stream_usage(trace, parsed)
+                                if has_instructions:
+                                    data = json.dumps(
+                                        strip_instructions(parsed),
+                                        ensure_ascii=False,
+                                        separators=(",", ":"),
+                                    )
+                    if not keepalive.write_bytes(f"data: {data}\n\n".encode("utf-8")):
+                        disconnected = True
+                        break
+            except UpstreamStreamError as exc:
+                stream_error = exc
+        finally:
+            keepalive.stop()
+            close_quietly(response)
+            if trace is not None:
+                self.dump_response(trace, stream=True)
+
+        if disconnected:
+            self._log_event(f"STREAM_INCOMPLETE {route} reason=client_disconnected")
+        elif stream_error is not None:
+            self._log_event(
+                f"STREAM_INCOMPLETE {route} reason={stream_error.reason} "
+                f"detail={stream_error.detail}"
+            )
+        elif not saw_done:
+            self._log_event(f"STREAM_INCOMPLETE {route} reason=upstream_eof")
+
+    def stream_chat_response(
+        self, response, chat_request: dict, trace: RequestTrace | None = None
+    ) -> None:
+        state = ChatStreamState(chat_request.get("model") or DEFAULT_MODEL)
+        self.start_sse()
+        keepalive = _SseKeepalive(self, self._keepalive_interval()).start()
+        sent_completed = False
+        saw_done = False
+        disconnected = False
+        stream_error: UpstreamStreamError | None = None
+        route = trace.context["route"] if trace is not None else self.request_path()
+
+        try:
+            try:
+                for event_name, data in read_stream_response(response):
+                    if not data:
+                        continue
+                    if trace is not None:
+                        self.accumulate_sse(trace, data)
+                    if data == "[DONE]":
+                        saw_done = True
+                        if not sent_completed:
+                            self._log_event(
+                                f"STREAM_INCOMPLETE {route} reason=done_without_completed "
+                                f"text_chars={state.text_chars} tools={state.next_tool_index}"
+                            )
+                            if not state.has_useful_output():
+                                break
+                            for extra in state.finalize_empty_tool_args():
+                                if not keepalive.write_json(extra):
+                                    disconnected = True
+                                    break
+                            if disconnected:
+                                break
+                            if not keepalive.write_json(stream_done_chunk(state)):
+                                disconnected = True
+                                break
+                            sent_completed = True
+                        if not keepalive.write_done():
+                            disconnected = True
+                        break
+
+                    try:
+                        event = json.loads(data)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+
+                    chunks = state.translate_event(event_name, event)
+                    for chunk in chunks:
+                        if not keepalive.write_json(chunk):
+                            disconnected = True
+                            break
+                    if disconnected:
+                        break
+                    event_type = event_name or event.get("type")
+                    if event_type in (
+                        "response.completed",
+                        "response.incomplete",
+                        "response.failed",
+                    ):
+                        finish_reason = (
+                            chunks[-1]["choices"][0]["finish_reason"]
+                            if chunks
+                            else "unknown"
+                        )
+                        err_msg = (
+                            chunks[-1].get("error", {}).get("message", "")
+                            if chunks and isinstance(chunks[-1].get("error"), dict)
+                            else ""
+                        )
+                        if (
+                            event_type != "response.completed"
+                            or finish_reason in ("length", "error", "content_filter")
+                            or not state.has_useful_output()
+                        ):
+                            detail_suffix = f" error={err_msg!r}" if err_msg else ""
+                            self._log_event(
+                                f"STREAM_FINISH {route} event={event_type} "
+                                f"finish={finish_reason} text_chars={state.text_chars} "
+                                f"tools={state.next_tool_index}{detail_suffix}"
+                            )
+                        sent_completed = True
+                        if trace is not None and event_type != "response.failed":
+                            self.capture_stream_usage(trace, event)
+                        if not keepalive.write_done():
+                            disconnected = True
+                        break
+            except UpstreamStreamError as exc:
+                stream_error = exc
+        finally:
+            keepalive.stop()
+            close_quietly(response)
+            if trace is not None:
+                self.dump_response(trace, stream=True)
+
+        if disconnected and not sent_completed:
+            self._log_event(
+                f"STREAM_INCOMPLETE {route} reason=client_disconnected "
+                f"text_chars={state.text_chars} tools={state.next_tool_index}"
+            )
+            return
+        if disconnected or sent_completed or saw_done:
+            return
+        if stream_error is not None:
+            self._log_event(
+                f"STREAM_INCOMPLETE {route} reason={stream_error.reason} "
+                f"detail={stream_error.detail} text_chars={state.text_chars} "
+                f"tools={state.next_tool_index}"
+            )
+            return
+        self._log_event(
+            f"STREAM_INCOMPLETE {route} reason=upstream_eof "
+            f"text_chars={state.text_chars} tools={state.next_tool_index}"
+        )
