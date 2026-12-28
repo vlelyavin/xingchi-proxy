@@ -640,3 +640,29 @@ class CompactionTests(GatewayTestCase):
         self.assertLessEqual(len(transcript), 1800)
         self.assertIn(goal, transcript)
         self.assertNotIn("r" * 800, transcript)
+
+    def test_75_codex_setup_and_custom_tool_pairs_survive_the_fold(self):
+        setup = [
+            {"type": "additional_tools", "role": "developer", "tools": [{"type": "custom", "name": "exec"}]},
+            {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Aturan " * 4000}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>"}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Tugas " * 2000}]},
+        ]
+        turns = [{"type": "function_call", "call_id": "w", "name": "wait", "arguments": "{}"},
+                 {"type": "function_call_output", "call_id": "w", "output": "ok"}]
+        for idx in range(80):
+            turns.append({"type": "custom_tool_call", "call_id": f"c{idx}", "name": "exec", "input": f"echo {idx}"})
+            turns.append({"type": "custom_tool_call_output", "call_id": f"c{idx}", "output": f"hasil {idx}"})
+        self.upstream.fixture["responses_payload"] = {"id": "resp_codex", "output": [], "usage": {}}
+        for extra in range(4):  # berbagai paritas titik potong
+            items = setup + turns[: len(turns) - 2 * extra]
+            status, _, _ = self.request("POST", "/v1/responses", {"model": "gpt-6.3-astra", "input": items})
+            self.assertEqual(status, 200)
+            sent = json.loads(self.upstream.requests[-1]["body"].decode("utf-8"))["input"]
+            self.assertLessEqual(len(sent), 90)
+            self.assertEqual(sent[:4], setup)
+            self.assertEqual(sent[-1], items[-1])
+            self.assertIn("Assistant called tool `exec` with args: echo 5", json.dumps(sent))
+            calls = {i.get("call_id") for i in sent if i.get("type") == "custom_tool_call"}
+            outputs = {i.get("call_id") for i in sent if i.get("type") == "custom_tool_call_output"}
+            self.assertEqual(calls, outputs)

@@ -10,6 +10,8 @@ import json
 
 _FOLDED_PREFIX = "[Earlier conversation history"
 _MAX_FOLDED_BLOCKS = 3
+_CALL_TYPES = ("function_call", "custom_tool_call")
+_OUTPUT_TYPES = ("function_call_output", "custom_tool_call_output")
 
 
 def is_input_limit_error(status: int, code: object, message: str) -> bool:
@@ -109,12 +111,12 @@ def _render_entry(item, tool_max_chars: int) -> tuple[str, str, str, int]:
         return _clamp_middle(str(item), tool_max_chars), "message", "", 0
 
     item_type = item.get("type")
-    if item_type == "function_call":
+    if item_type in _CALL_TYPES:
         name = item.get("name") or ""
-        arguments = _json_compact(item.get("arguments", ""))
+        arguments = _json_compact(item.get("arguments", item.get("input", "")))
         return f"Assistant called tool `{name}` with args: {arguments}", "message", "", 0
 
-    if item_type == "function_call_output":
+    if item_type in _OUTPUT_TYPES:
         call_id = item.get("call_id") or ""
         raw_output = _json_compact(item.get("output", ""))
         clamped = _clamp_middle(raw_output, tool_max_chars)
@@ -162,7 +164,7 @@ def _find_clean_cut(items: list, target_cut: int) -> int:
             item.get("call_id")
             for item in items[:cut]
             if isinstance(item, dict)
-            and item.get("type") == "function_call"
+            and item.get("type") in _CALL_TYPES
             and isinstance(item.get("call_id"), str)
             and item.get("call_id")
         }
@@ -172,7 +174,7 @@ def _find_clean_cut(items: list, target_cut: int) -> int:
                 item = items[idx]
                 if (
                     isinstance(item, dict)
-                    and item.get("type") == "function_call_output"
+                    and item.get("type") in _OUTPUT_TYPES
                     and item.get("call_id") in folded_call_ids
                 ):
                     furthest = idx
@@ -182,7 +184,7 @@ def _find_clean_cut(items: list, target_cut: int) -> int:
         while (
             cut < total
             and isinstance(items[cut], dict)
-            and items[cut].get("type") == "function_call_output"
+            and items[cut].get("type") in _OUTPUT_TYPES
         ):
             cut += 1
         break
@@ -197,7 +199,7 @@ def _fallback_cut(items: list, target_cut: int, min_cut: int) -> int:
         item = items[candidate]
         if not (
             isinstance(item, dict)
-            and item.get("type") == "function_call_output"
+            and item.get("type") in _OUTPUT_TYPES
         ):
             return candidate
     return max(1, min(lo, total - 1))
@@ -407,6 +409,19 @@ def compact_input_items(
     ] + items[cut:], cut
 
 
+def _setup_length(items: list) -> int:
+    """Panjang pembuka agent: tools dan instruksi developer, lalu tugas user sesudahnya."""
+
+    def run(start: int, role: str) -> int:
+        end = start
+        while end < len(items) and isinstance(items[end], dict) and items[end].get("role") == role:
+            end += 1
+        return end
+
+    developer_end = run(0, "developer")
+    return run(developer_end, "user") if developer_end else 0
+
+
 def compact_responses_body(
     body: dict,
     max_items: int,
@@ -417,9 +432,12 @@ def compact_responses_body(
     """Kompakasi array input pada payload Responses API bila diperlukan."""
     if not isinstance(body, dict) or not isinstance(body.get("input"), list):
         return body, 0
+    items = body["input"]
+    # Codex mendeklarasikan tools di item pertama: bila ikut dilipat, model kehilangan terminalnya
+    setup = _setup_length(items)
     compacted, folded = compact_input_items(
-        body["input"],
-        max_items=max_items,
+        items[setup:],
+        max_items=max(1, max_items - setup) if max_items > 0 else max_items,
         mode=mode,
         tool_max_chars=tool_max_chars,
         compact_max_chars=compact_max_chars,
@@ -427,7 +445,7 @@ def compact_responses_body(
     if folded == 0:
         return body, 0
     updated = dict(body)
-    updated["input"] = compacted
+    updated["input"] = items[:setup] + compacted
     return updated, folded
 
 
