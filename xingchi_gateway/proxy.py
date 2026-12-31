@@ -27,6 +27,7 @@ from .translate import (
 from .upstream import (
     UpstreamFailure,
     parse_error_body,
+    read_stream_response,
     request_upstream,
 )
 
@@ -400,6 +401,49 @@ class ProxyMixin(TraceMixin, StreamMixin):
         self.dump_response(trace, body=value, truncated=truncated)
         self.send_raw(status, content_type, sanitize_json_body(body, content_type))
 
+    def _collect_stream_response(self, response) -> dict | None:
+        """Собрать финальный объект ответа из SSE-стрима /v1/responses (для non-stream клиента)."""
+        try:
+            ctype = str(response.headers.get("Content-Type", "") or "").lower()
+        except Exception:
+            ctype = ""
+        if "text/event-stream" not in ctype:
+            # апстрим ответил обычным JSON (тесты/нестандартный шлюз) — берём как есть
+            try:
+                body = response.read()
+            except _READ_ERRORS:
+                return None
+            finally:
+                close_quietly(response)
+            try:
+                data = json.loads(body.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return None
+            return data if isinstance(data, dict) else None
+        final: dict | None = None
+        try:
+            for _event_name, data in read_stream_response(response):
+                if not data or data == "[DONE]":
+                    continue
+                try:
+                    event = json.loads(data)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                etype = event.get("type")
+                if etype == "response.completed":
+                    candidate = event.get("response")
+                    if isinstance(candidate, dict):
+                        final = candidate
+                elif etype in ("response.failed", "error"):
+                    return None
+        except Exception:
+            return None
+        finally:
+            close_quietly(response)
+        return final
+
     def proxy_chat_completions(
         self, api_key: str | None = None, candidates: list[dict] | None = None
     ) -> None:
@@ -437,7 +481,11 @@ class ProxyMixin(TraceMixin, StreamMixin):
             self.dump_response(trace)
             return
 
+        client_stream = body.get("stream") is True
         responses_body = translate_chat_request(body)
+        if not client_stream:
+            # upstream accepts stream:true only; aggregate the SSE for non-stream callers
+            responses_body["stream"] = True
         response, _, _, failure = self._open_compacted(
             responses_body, None, resolved, trace, already_sanitized=True
         )
@@ -450,24 +498,32 @@ class ProxyMixin(TraceMixin, StreamMixin):
                 self.send_network_error()
             return
 
-        if responses_body.get("stream") is True:
+        if responses_body.get("stream") is True and client_stream:
             trace.stream = True
             self.stream_chat_response(response, body, trace)
             return
 
-        try:
-            upstream_json_bytes = response.read()
-        except _READ_ERRORS:
-            self.send_network_error()
-            return
-        finally:
-            close_quietly(response)
+        if responses_body.get("stream") is True:
+            upstream_json = self._collect_stream_response(response)
+            if upstream_json is None:
+                self.send_network_error()
+                return
+            upstream_json_bytes = json.dumps(upstream_json, ensure_ascii=False).encode("utf-8")
+        else:
+            try:
+                upstream_json_bytes = response.read()
+            except _READ_ERRORS:
+                self.send_network_error()
+                return
+            finally:
+                close_quietly(response)
 
-        try:
-            upstream_json = json.loads(upstream_json_bytes.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            self.send_network_error()
-            return
+            try:
+                upstream_json = json.loads(upstream_json_bytes.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                self.send_network_error()
+                return
+
         if not isinstance(upstream_json, dict):
             self.send_network_error()
             return

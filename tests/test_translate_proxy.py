@@ -123,7 +123,9 @@ class TranslateProxyTests(GatewayTestCase):
         self.assertEqual(translated["top_p"], 0.75)
         self.assertEqual(translated["tool_choice"], "auto")
         self.assertIs(translated["parallel_tool_calls"], True)
-        self.assertIs(translated["stream"], False)
+        # upstream (xingchiapi/keyruo) accepts stream:true only: gateway forces it even
+        # for non-stream callers and aggregates the SSE back into a chat.completion
+        self.assertIs(translated["stream"], True)
         self.assertEqual(
             translated["tools"],
             [
@@ -801,3 +803,47 @@ class TranslateProxyTests(GatewayTestCase):
         self.assertEqual(
             payload["usage"]["completion_tokens_details"], {"reasoning_tokens": 12}
         )
+
+    def test_78_nonstream_chat_aggregates_sse_completed(self):
+        self.upstream.fixture["responses_content_type"] = "text/event-stream"
+        self.upstream.fixture["responses_events"] = [
+            {
+                "type": "response.output_text.delta",
+                "data": {"type": "response.output_text.delta", "delta": "Hello"},
+            },
+            {
+                "type": "response.completed",
+                "data": {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_agg",
+                        "object": "response",
+                        "status": "completed",
+                        "model": "gpt-6.3-astra",
+                        "output": [
+                            {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": "Hello"}],
+                            }
+                        ],
+                        "usage": {
+                            "input_tokens": 5,
+                            "output_tokens": 1,
+                            "total_tokens": 6,
+                        },
+                    },
+                },
+            },
+        ]
+        status, _, body = self.post_chat(
+            {
+                "model": "gpt-6.3-astra",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "stream": False,
+            }
+        )
+        self.assertEqual(status, 200)
+        payload = self.parse_json(body)
+        self.assertEqual(payload["object"], "chat.completion")
+        self.assertEqual(payload["choices"][0]["message"]["content"], "Hello")
